@@ -20,16 +20,16 @@ class DSpineSpeculator(DFlash2Speculator):
 
     def _prepare_candidates(self, model_output, num_reqs):
         hidden_states, final_pre_injection = model_output
-        num_sample = num_reqs * self.num_speculative_steps
+        num_sample = num_reqs * self.draft_block
         sample_indices = self.sample_indices[:num_sample]
         candidate_ids, _ = self.model.compute_candidates(
             self.to_head_dtype(hidden_states[sample_indices])
         )
         final_pre_injection = final_pre_injection[sample_indices].view(
-            num_reqs, self.num_speculative_steps, -1
+            num_reqs, self.draft_block, -1
         )
         candidate_ids = candidate_ids.view(
-            num_reqs, self.num_speculative_steps, self.top_k
+            num_reqs, self.draft_block, self.top_k
         )
         anchor_token_ids = self.input_buffers.input_ids[
             : num_reqs * self.num_query_per_req : self.num_query_per_req
