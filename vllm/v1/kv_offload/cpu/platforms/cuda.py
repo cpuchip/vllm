@@ -15,7 +15,7 @@ import torch
 from vllm import _custom_ops as ops
 from vllm.distributed.device_communicators.cuda_wrapper import CudaRTLibrary
 from vllm.logger import init_logger
-from vllm.platforms import current_platform
+from vllm.platforms import current_platform, in_wsl
 from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm.v1.kv_offload.cpu.engines.base import CopyEngine
 from vllm.v1.kv_offload.cpu.engines.factory import CopyEngineFactory
@@ -182,6 +182,10 @@ class CudaRuntime(DeviceRuntime):
         # Triton. The Triton kernel dereferences CPU pointers on the GPU,
         # which is only valid for pinned host memory.
         if device_to_cpu or not host_memory_is_pinned:
+            return ops.swap_blocks_batch
+        # WSL2 maps registered host memory at another device address, so a kernel
+        # reading the host address faults. The driver's copy takes host addresses.
+        if in_wsl():
             return ops.swap_blocks_batch
         # Fall back to the C++ DMA path where Triton isn't usable.
         if not HAS_TRITON:
