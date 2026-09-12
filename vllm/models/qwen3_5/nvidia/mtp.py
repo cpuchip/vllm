@@ -11,6 +11,7 @@ from transformers import Qwen3_5MoeTextConfig, Qwen3_5TextConfig
 from vllm.config import VllmConfig
 from vllm.distributed import tensor_model_parallel_all_gather
 from vllm.kernels.triton.fused_pre_fc_norms import fused_pre_fc_norms
+from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_allreduce_gemma_rms_norm import (
     fused_allreduce_gemma_rms_norm,
 )
@@ -40,6 +41,9 @@ from vllm.sequence import IntermediateTensors
 from .model import Qwen3_5DecoderLayer, Qwen3_5Model, Qwen3_5RMSNorm
 
 
+logger = init_logger(__name__)
+
+
 class Qwen3_5MultiTokenPredictor(nn.Module):
     hf_to_vllm_mapper = Qwen3_5Model.hf_to_vllm_mapper
 
@@ -64,6 +68,26 @@ class Qwen3_5MultiTokenPredictor(nn.Module):
             quant_config=quant_config,
             prefix=maybe_prefix(prefix, "embed_tokens"),
         )
+
+        # syv patch: vocab-truncated draft head. If the checkpoint ships
+        # mtp_draft_vocab_ids.pt (built by build_draft_vocab.py) the drafter
+        # scores only those rows (mtp.draft_lm_head.*) instead of the full
+        # 248k-row lm_head; logits for all other ids are -inf. Speculative
+        # decoding stays exact, only the acceptance rate can change.
+        import os as _os
+        self.draft_lm_head = None
+        self.draft_vocab_ids = None
+        _ids_path = _os.path.join(model_config.model, "mtp_draft_vocab_ids.pt")
+        if _os.path.exists(_ids_path) and _os.environ.get("MTP_DRAFT_VOCAB", "1") != "0":
+            _ids = torch.load(_ids_path, map_location="cpu")
+            self.draft_vocab_ids = _ids
+            self.draft_lm_head = ParallelLMHead(
+                int(_ids.numel()),
+                config.hidden_size,
+                quant_config=vllm_config.quant_config,
+                prefix=maybe_prefix(prefix, "draft_lm_head"),
+            )
+            logger.info("MTP drafter uses a %d-token draft head", int(_ids.numel()))
 
         # Workaround: mtp.fc is stored as BF16 in NVFP4 checkpoints but is
         # missing from hf_quant_config.json exclude_modules. Force unquantized.
@@ -189,6 +213,12 @@ class Qwen3_5MTP(LocalArgmaxMixin, nn.Module, SupportsMultiModal, SupportsPP):
             self.lm_head = self.lm_head.tie_weights(self.model.embed_tokens)
 
         self.logits_processor = LogitsProcessor(config.vocab_size)
+        # syv patch: vocab-truncated draft head
+        self.draft_logits_processor = (
+            LogitsProcessor(int(self.model.draft_vocab_ids.numel()))
+            if getattr(self.model, "draft_lm_head", None) is not None
+            else None
+        )
 
         self.make_empty_intermediate_tensors = (
             self.model.make_empty_intermediate_tensors
@@ -244,6 +274,18 @@ class Qwen3_5MTP(LocalArgmaxMixin, nn.Module, SupportsMultiModal, SupportsPP):
         hidden_states: torch.Tensor,
         spec_step_idx: int = 0,
     ) -> torch.Tensor | None:
+        # syv patch: vocab-truncated draft head
+        if self.draft_logits_processor is not None:
+            sub = self.draft_logits_processor(self.model.draft_lm_head, hidden_states)
+            if sub is None:
+                return None
+            ids = self.model.draft_vocab_ids
+            if ids.device != sub.device:
+                ids = ids.to(sub.device)
+                self.model.draft_vocab_ids = ids
+            full = sub.new_full((sub.shape[0], self.config.vocab_size), float("-inf"))
+            full.index_copy_(1, ids, sub)
+            return full
         return self.logits_processor(self.lm_head, hidden_states)
 
     def get_top_tokens(
@@ -263,6 +305,9 @@ class Qwen3_5MTP(LocalArgmaxMixin, nn.Module, SupportsMultiModal, SupportsPP):
         def remap_weight_names(weights):
             for name, weight in weights:
                 if self.is_unused_checkpoint_weight(name):
+                    continue
+                # syv patch: skip the truncated draft head when it is disabled
+                if "draft_lm_head" in name and self.model.draft_lm_head is None:
                     continue
                 if name.startswith("mtp."):
                     name = name.replace("mtp.", "model.")
