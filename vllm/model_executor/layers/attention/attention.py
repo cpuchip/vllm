@@ -111,6 +111,7 @@ def _largest_kernel_block_within(
     kv_cache_spec: KVCacheSpec | None = None,
     divisor_of: int | None = None,
     layer_name: str | None = None,
+    prefer_multiple_of: int | None = None,
 ) -> int:
     """Largest supported kernel block size whose page fits in `page_budget`.
 
@@ -122,6 +123,8 @@ def _largest_kernel_block_within(
 
     With `divisor_of`, prefer the largest fitting block that divides it, so the
     page can be scaled to `divisor_of` by an integer ratio instead of padded.
+    With `prefer_multiple_of` too, prefer among those the largest that is also a
+    multiple of it.
     """
     from vllm.v1.attention.backend import MultipleOf
 
@@ -153,6 +156,10 @@ def _largest_kernel_block_within(
             if divisor_of % b == 0
         )
         if dividing:
+            if prefer_multiple_of:
+                preferred = [b for b in dividing if b % prefer_multiple_of == 0]
+                if preferred:
+                    return max(preferred)
             return max(dividing)
     return max(fitting) if fitting else smallest
 
@@ -747,6 +754,15 @@ class Attention(nn.Module, AttentionLayerBase):
                 kv_cache_spec,
                 divisor_of=divisor_of,
                 layer_name=self.layer_name,
+                # KVarN's hash unit is 128 tokens. The largest divisor of a 2176
+                # primary block that fits is 272, which 128 does not divide, so
+                # prefix_match_unit=128 would be refused (#179).
+                prefer_multiple_of=(
+                    128
+                    if self.is_draft_layer
+                    and str(vllm_config.cache_config.cache_dtype).startswith("kvarn_")
+                    else None
+                ),
             )
             if self.is_draft_layer and shared_page is not None:
                 logger.info_once(
