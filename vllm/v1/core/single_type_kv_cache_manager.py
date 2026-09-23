@@ -7,6 +7,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, Final
 
+import vllm.envs as envs
 from vllm.distributed.kv_events import MEDIUM_CPU
 from vllm.utils.gc_utils import untracked_list
 from vllm.utils.math_utils import cdiv, round_down
@@ -2075,6 +2076,29 @@ class MambaManager(SingleTypeKVCacheManager):
             self._tips: dict[BlockHash, BlockHash | None] = {}
             self._req_hit: dict[str, BlockHash] = {}
             self._req_tip: dict[str, tuple[int, BlockHash]] = {}
+        # Opt-in: cached states a follow-up turn can resume from, held until the
+        # request finishes. See `_hold_checkpoint`.
+        self._hold_checkpoints = (
+            self.enable_caching and envs.VLLM_MAMBA_ALIGN_KEEP_CHECKPOINTS
+        )
+        self._held_checkpoints: dict[str, list[KVCacheBlock]] = {}
+
+    def _hold_checkpoint(self, request_id: str, block: KVCacheBlock) -> None:
+        """Hold a cached prompt-region state until the request finishes.
+
+        Freed mid-request, it would sit in the eviction queue ahead of the
+        attention blocks it unlocks, and a hybrid hit is the intersection of
+        both. At most three per request; a fourth frees the oldest.
+        """
+        if not self._hold_checkpoints or block.is_null or block.block_hash is None:
+            return
+        held = self._held_checkpoints.setdefault(request_id, [])
+        if any(b is block for b in held):
+            return
+        block.ref_cnt += 1
+        held.append(block)
+        if len(held) > 3:
+            self.block_pool.free_blocks([held.pop(0)])
 
     def add_local_computed_blocks(
         self,
@@ -2097,6 +2121,7 @@ class MambaManager(SingleTypeKVCacheManager):
             self._req_hit[request_id] = get_block_hash(
                 new_computed_blocks[-1].block_hash
             )
+            self._hold_checkpoint(request_id, new_computed_blocks[-1])
 
     @classmethod
     def find_longest_cache_hit(
@@ -2535,6 +2560,7 @@ class MambaManager(SingleTypeKVCacheManager):
                     self.block_pool.move_block_hashes(source_block, cow_block)
                     self._pending_cow_copies.append((source_block, cow_block))
                     source_block.ref_cnt += 1
+                    self._hold_checkpoint(request_id, cow_block)
                     producer_tail = self._producer_partial_tail_reqs.pop(
                         request_id, None
                     )
@@ -2616,6 +2642,7 @@ class MambaManager(SingleTypeKVCacheManager):
                 is not None
             ):
                 self._record_cached_boundary(request.request_id, block)
+                self._hold_checkpoint(request.request_id, block)
             self._pending_prefill_checkpoints[request.request_id] = (offset, block)
         return (offset, block)
 
@@ -2692,7 +2719,9 @@ class MambaManager(SingleTypeKVCacheManager):
             ) is not None:
                 self.block_pool._maybe_evict_cached_block(pending_ckpt[1])
                 self.block_pool.free_blocks([pending_ckpt[1]])
-        return super().pop_blocks_for_free(request_id)
+        # The caller frees in reverse order, so the front is evicted last.
+        held = self._held_checkpoints.pop(request_id, [])
+        return held + super().pop_blocks_for_free(request_id)
 
     def get_num_skipped_tokens(self, num_computed_tokens: int) -> int:
         """Get the number of tokens whose mamba state are not needed anymore. Mamba only
@@ -2737,6 +2766,8 @@ class MambaManager(SingleTypeKVCacheManager):
                     if block.is_null or block.block_hash is None:
                         continue
                     self._record_cached_boundary(request.request_id, block)
+                    if (idx + 1) * self.block_size <= request.num_prompt_tokens:
+                        self._hold_checkpoint(request.request_id, block)
 
     def _decode_resume_block_idx(
         self, request_id: str, processed_tokens: int, num_prompt_tokens: int
