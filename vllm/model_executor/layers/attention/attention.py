@@ -786,6 +786,19 @@ class Attention(nn.Module, AttentionLayerBase):
                 spec, sliding_window=self.sliding_window
             )
         else:
+            # KVarN packs whole groups of tokens; the slot carries their bytes.
+            slot_bytes = None
+            if isinstance(self.kv_cache_dtype, str) and self.kv_cache_dtype.startswith(
+                "kvarn_"
+            ):
+                from vllm.model_executor.layers.quantization.kvarn.config import (
+                    KVarNConfig,
+                )
+
+                kvarn_config = KVarNConfig.from_cache_dtype(
+                    self.kv_cache_dtype, self.head_size
+                )
+                slot_bytes = kvarn_config.tile_bytes_aligned // kvarn_config.group
             spec = AttentionSpec(
                 block_size=block_size,
                 num_kv_heads=self.num_kv_heads,
@@ -793,6 +806,7 @@ class Attention(nn.Module, AttentionLayerBase):
                 head_size_v=self.head_size_v,
                 dtype=self.kv_cache_torch_dtype,
                 kv_quant_mode=quant_mode,
+                state_content_bytes=slot_bytes,
             )
             return FullAttentionManager.layer_config(spec)
 
