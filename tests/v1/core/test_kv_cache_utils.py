@@ -153,10 +153,10 @@ def test_hisparse_steady_state_concurrency_excludes_released_device_pages():
     # Admission takes indexer 10 + device 10 + hot 4 = 24 blocks and steady
     # state 16, so 3 fit (2 x 16 + 24 <= 64) but not 4 (3 x 16 + 24 > 64).
     assert get_hisparse_steady_state_concurrency(config, kv_cache_config) == 3.5
-    # The worst-case bound charges all 10 device pages.
+    # The worst-case bound charges all 10 device pages, and leaves out the null block.
     assert get_max_concurrency_for_kv_cache_config(
         config, kv_cache_config
-    ) == pytest.approx(64 / 24)
+    ) == pytest.approx(63 / 24)
 
 
 def _hisparse_mla_layout_inputs(
@@ -1943,6 +1943,7 @@ def test_group_block_table_width_matches_layer(layer_type, dcp_size, expected_wi
 
 
 def test_get_max_concurrency_for_kv_cache_config():
+    # Every pool below has one block more than its requests use: the null block.
     # Create a VllmConfig
     model_id = "Qwen/Qwen1.5-7B"
     max_model_len = 16384
@@ -1977,7 +1978,7 @@ def test_get_max_concurrency_for_kv_cache_config():
     sliding_window_spec = sliding_window_layer(full_attention_spec, 1024)
 
     kv_cache_config_full_attention = KVCacheConfig(
-        num_blocks=int(1024 * 1.5),
+        num_blocks=int(1024 * 1.5) + 1,
         kv_cache_tensors=[],
         kv_cache_groups=[
             new_kv_cache_group([f"layer_{i}" for i in range(32)], full_attention_spec),
@@ -1989,7 +1990,7 @@ def test_get_max_concurrency_for_kv_cache_config():
     assert max_concurrency_full_attention == 1.5
 
     kv_cache_config_sliding_window = KVCacheConfig(
-        num_blocks=129 * 3,
+        num_blocks=129 * 3 + 1,
         kv_cache_tensors=[],
         kv_cache_groups=[
             new_kv_cache_group([f"layer_{i}" for i in range(32)], sliding_window_spec),
@@ -2001,7 +2002,7 @@ def test_get_max_concurrency_for_kv_cache_config():
     assert max_concurrency_sliding_window == 3
 
     kv_cache_config_hybrid_model = KVCacheConfig(
-        num_blocks=(1024 + 129) * 3,
+        num_blocks=(1024 + 129) * 3 + 1,
         kv_cache_tensors=[],
         kv_cache_groups=[
             new_kv_cache_group([f"layer_{i}" for i in range(32)], full_attention_spec),
@@ -2025,7 +2026,7 @@ def test_get_max_concurrency_for_kv_cache_config():
     # same as the equal-hybrid case above, regardless of the second group
     # holding only 2 layers.
     kv_cache_config_unequal_groups = KVCacheConfig(
-        num_blocks=1153 * 3,
+        num_blocks=1153 * 3 + 1,
         kv_cache_tensors=[],
         kv_cache_groups=[
             new_kv_cache_group([f"layer_{i}" for i in range(32)], full_attention_spec),
@@ -2046,7 +2047,7 @@ def test_get_max_concurrency_for_kv_cache_config():
     # reporting 3459/1057 = 3.27 here instead of 3 — and a different value
     # again for the scheduler-config shape below.
     kv_cache_config_uniform_group = KVCacheConfig(
-        num_blocks=1153 * 3,
+        num_blocks=1153 * 3 + 1,
         kv_cache_tensors=[],
         kv_cache_groups=[
             new_kv_cache_group([f"layer_{i}" for i in range(4)], full_attention_spec),

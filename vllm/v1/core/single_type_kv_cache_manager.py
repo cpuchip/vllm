@@ -2002,8 +2002,13 @@ class MambaManager(SingleTypeKVCacheManager):
                 vllm_config.cache_config.prefix_cache_retention_interval == 0
                 and attn_block_size * dcp_size > block_size
             )
+            # Retirement follows processed tokens. Each queued batch can keep
+            # a state live while the next batch allocates its destination:
+            # single-batch execution needs two states, async depth two needs
+            # three.
+            state_blocks = 1 + vllm_config.max_concurrent_batches
             return (
-                2
+                state_blocks
                 + decode_hold
                 + params.num_speculative_blocks
                 + params.num_prefill_checkpoint_blocks
@@ -2025,8 +2030,8 @@ class MambaManager(SingleTypeKVCacheManager):
         assert isinstance(params, MambaManager.Params)
         if params.enable_prefix_caching:
             # Block table rows are position-indexed over the full sequence
-            # even though only 2 + num_speculative_blocks state blocks are
-            # resident at a time (earlier states are nulled out by
+            # even though only a bounded set of in-flight state and speculative
+            # scratch blocks is resident (older states are nulled out by
             # remove_skipped_blocks), so the row length must cover max_len
             # rather than max_allocated_blocks_per_request.
             return cdiv(max_len, block_size) + params.num_speculative_blocks

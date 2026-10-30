@@ -7097,10 +7097,12 @@ def test_mamba_decode_retains_only_latest_common_boundary(
         (128, 1, None, 2),
     ],
 )
+@pytest.mark.parametrize("max_concurrent_batches", [1, 2, 3])
 def test_mamba_decode_common_boundary_capacity_reservation(
-    attn_block_size, dcp, retention_interval, expected_blocks
+    attn_block_size, dcp, retention_interval, expected_blocks, max_concurrent_batches
 ):
-    """Only mismatched-grid sparse retention reserves the third Mamba state."""
+    """Mismatched-grid sparse retention reserves one more Mamba state, and so
+    does each batch in flight beyond the first."""
     config = _make_hybrid_kv_cache_config(16, 200, ["full", "mamba"])
     vllm_config = SimpleNamespace(
         cache_config=SimpleNamespace(
@@ -7108,13 +7110,14 @@ def test_mamba_decode_common_boundary_capacity_reservation(
             prefix_cache_retention_interval=retention_interval,
         ),
         parallel_config=SimpleNamespace(decode_context_parallel_size=dcp),
+        max_concurrent_batches=max_concurrent_batches,
     )
     mamba_group = config.kv_cache_groups[1]
     assert (
         mamba_group.max_allocated_blocks_per_request(
             vllm_config  # type: ignore[arg-type]
         )
-        == expected_blocks
+        == expected_blocks + max_concurrent_batches - 1
     )
 
 
