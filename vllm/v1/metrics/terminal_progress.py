@@ -17,11 +17,16 @@ def reading(request, completed, *, start=None):
     if now - request._terminal_read_last < 1.0:
         return
     request._terminal_read_last = now
+    # InputProcessor.assign_request_id appends exactly one random suffix.
+    # OutputProcessor logs external_req_id; keep all phases on that same ID.
+    request_id = request.request_id
+    if not envs.VLLM_DISABLE_REQUEST_ID_RANDOMIZATION:
+        request_id = request_id.rsplit("-", 1)[0]
     print(
         f"[hyperqwen] reading the prompt: {max(0, min(completed, request.num_prompt_tokens)):,} "
         f"of {request.num_prompt_tokens:,} tokens, "
         f"{now - request._terminal_started:.0f} s so far "
-        f"(req {request.request_id})", flush=True,
+        f"(req {request_id})", flush=True,
     )
 
 
