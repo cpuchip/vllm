@@ -78,6 +78,15 @@ TERM_PLOTLIB_AVAILABLE = (importlib.util.find_spec("termplotlib") is not None) a
 )
 
 
+def _benchmark_probe_headers(headers: dict[str, str] | None) -> dict[str, str]:
+    """Honor an explicit Authorization header regardless of its HTTP casing."""
+    result = dict(headers or {})
+    if not any(name.lower() == "authorization" for name in result):
+        if api_key := os.environ.get("OPENAI_API_KEY"):
+            result["Authorization"] = f"Bearer {api_key}"
+    return result
+
+
 async def _align_prompts_to_server_tokenizer(
     base_url: str,
     model_id: str,
@@ -93,9 +102,7 @@ async def _align_prompts_to_server_tokenizer(
     detok_url = f"{base_url}/detokenize"
     # The benchmark requests carry the key from OPENAI_API_KEY; this probe
     # must too, or a server bound with --api-key rejects it with a 401.
-    probe_headers = dict(headers or {})
-    if api_key := os.environ.get("OPENAI_API_KEY"):
-        probe_headers.setdefault("Authorization", f"Bearer {api_key}")
+    probe_headers = _benchmark_probe_headers(headers)
     connector = aiohttp.TCPConnector(ssl=ssl_context)
 
     async with aiohttp.ClientSession(connector=connector) as session:
@@ -234,9 +241,7 @@ async def fetch_spec_decode_metrics(
     # Same requirement as the /tokenize probe above: a server bound with
     # --api-key rejects an unauthenticated scrape, and the caller's
     # extra_headers only carries --header pairs, never the key.
-    scrape_headers = dict(headers or {})
-    if api_key := os.environ.get("OPENAI_API_KEY"):
-        scrape_headers.setdefault("Authorization", f"Bearer {api_key}")
+    scrape_headers = _benchmark_probe_headers(headers)
     try:
         async with session.get(metrics_url, headers=scrape_headers) as response:
             if response.status != 200:
@@ -316,9 +321,7 @@ async def fetch_diffusion_metrics(
     # Same requirement as the /tokenize probe above: a server bound with
     # --api-key rejects an unauthenticated scrape, and the caller's
     # extra_headers only carries --header pairs, never the key.
-    scrape_headers = dict(headers or {})
-    if api_key := os.environ.get("OPENAI_API_KEY"):
-        scrape_headers.setdefault("Authorization", f"Bearer {api_key}")
+    scrape_headers = _benchmark_probe_headers(headers)
     try:
         async with session.get(metrics_url, headers=scrape_headers) as response:
             if response.status != 200:
