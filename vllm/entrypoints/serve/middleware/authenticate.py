@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import hashlib
+import os
 import secrets
 from collections.abc import Awaitable
 
@@ -63,6 +64,12 @@ class AuthenticationMiddleware:
     def __init__(self, app: ASGIApp, tokens: list[str]) -> None:
         self.app = app
         self.api_tokens = [hashlib.sha256(t.encode("utf-8")).digest() for t in tokens]
+        # VLLM_METRICS_UNGUARDED=1 opts /metrics out of the key, for a Prometheus
+        # scraper that cannot send it. Off by default: the exposition carries
+        # request counts, token throughput and the served model name.
+        self.unguarded_paths = UNGUARDED_PATHS
+        if os.environ.get("VLLM_METRICS_UNGUARDED", "0") == "1":
+            self.unguarded_paths = UNGUARDED_PATHS | {"/metrics"}
 
     def verify_token(self, headers: Headers) -> bool:
         authorization_header_value = headers.get("Authorization")
@@ -98,7 +105,7 @@ class AuthenticationMiddleware:
         if _is_cors_preflight(scope, headers):
             return self.app(scope, receive, send)
         # Type narrow to satisfy mypy.
-        if probe_path not in UNGUARDED_PATHS and not self.verify_token(headers):
+        if probe_path not in self.unguarded_paths and not self.verify_token(headers):
             response = JSONResponse(content={"error": "Unauthorized"}, status_code=401)
             return response(scope, receive, send)
         return self.app(scope, receive, send)
