@@ -547,6 +547,35 @@ class OffloadingConnectorScheduler:
                 return None if defer_lookup else idx + required_window
         return None if defer_lookup else consecutive_hits
 
+    def _anchored_window_lookup(
+        self,
+        keys: Sequence[OffloadKey],
+        first_needed_idx: int,
+        req_context: ReqContext,
+        *,
+        probe: _LookupProbe,
+    ) -> int | None:
+        """End index of the hit run in `keys` from `first_needed_idx` on; chunks
+        below it are never stored. None if not converged."""
+        if first_needed_idx >= len(keys):
+            return len(keys)
+        defer_lookup = False
+        boundary = len(keys)
+        for idx in range(first_needed_idx, len(keys)):
+            match self.manager.lookup(keys[idx], req_context):
+                case LookupResult.HIT:
+                    probe.readable_keys.add(keys[idx])
+                case LookupResult.HIT_PENDING:
+                    # Present, just not readable yet; it counts as a hit.
+                    probe.readable_keys.discard(keys[idx])
+                case LookupResult.RETRY:
+                    # Keep scanning to let the manager kick off async lookups.
+                    defer_lookup = True
+                case LookupResult.MISS:
+                    boundary = idx
+                    break
+        return None if defer_lookup else boundary
+
     def _lookup_complete_chunks(
         self,
         req_status: RequestOffloadState,
@@ -682,6 +711,17 @@ class OffloadingConnectorScheduler:
                         if previous is not None:
                             readable_tokens = min(previous, readable_tokens)
                         probe.readable_full_attention_boundary = readable_tokens
+                elif (
+                    anchor_chunk := group_config.cache_hit_first_chunk(
+                        req_status.req.num_tokens
+                    )
+                ) is not None:
+                    num_hit_chunks = self._anchored_window_lookup(
+                        offload_keys,
+                        max(start_chunk_idx, anchor_chunk) - start_chunk_idx,
+                        req_context,
+                        probe=probe,
+                    )
                 else:
                     required_window = sliding_window_size_in_chunks
                     candidate_end = min(
@@ -1140,10 +1180,14 @@ class OffloadingConnectorScheduler:
             self.config.kv_group_configs, req_status.group_states
         ):
             start_chunk_idx = local_tokens // group_config.tokens_per_chunk
+            anchor_chunk = group_config.cache_hit_first_chunk(req_status.req.num_tokens)
             # Device blocks are not allocated yet: sparse groups load only
             # their window.
             window = group_config.load_window_size_in_chunks(num_cached_tokens)
-            if window is not None:
+            if anchor_chunk is not None:
+                # The generic window would include chunks that were never stored.
+                start_chunk_idx = max(start_chunk_idx, anchor_chunk)
+            elif window is not None:
                 num_chunks = cdiv(num_cached_tokens, group_config.tokens_per_chunk)
                 start_chunk_idx = max(start_chunk_idx, num_chunks - window)
             keys.extend(
@@ -1353,6 +1397,14 @@ class OffloadingConnectorScheduler:
                 if not block.is_null and (sync_load or block.block_hash is None):
                     load_start_gpu_block_idx = i
                     break
+
+            anchor_chunk = group_config.cache_hit_first_chunk(request.num_tokens)
+            if anchor_chunk is not None:
+                # prepare_load asserts every key is cached; none is below the anchor.
+                anchor_block = anchor_chunk * tokens_per_chunk // tokens_per_block
+                load_start_gpu_block_idx = min(
+                    max(load_start_gpu_block_idx, anchor_block), num_gpu_blocks
+                )
 
             assert num_locally_computed_tokens % tokens_per_block == 0
             num_pending_gpu_blocks = num_gpu_blocks - load_start_gpu_block_idx
