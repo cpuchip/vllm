@@ -19,7 +19,7 @@ from vllm.v1.attention.backends.registry import AttentionBackendEnum
 if TYPE_CHECKING:
     from torch.distributed import PrefixStore, ProcessGroup
 
-    from vllm.config import ParallelConfig, VllmConfig
+    from vllm.config import ModelConfig, ParallelConfig, VllmConfig
     from vllm.config.compilation import CUDAGraphCaptureDefaults
     from vllm.config.kernel import IrOpPriorityConfig
     from vllm.inputs import EngineInput
@@ -68,6 +68,19 @@ def get_assigned_physical_gpu_ids() -> list[int] | None:
 def in_wsl() -> bool:
     # Reference: https://github.com/microsoft/WSL/issues/4071
     return "microsoft" in " ".join(platform.uname()).lower()
+
+
+def _draft_is_windowed(draft_config: "ModelConfig") -> bool:
+    """Whether every attention layer of the drafter is a sliding-window one."""
+    if getattr(draft_config, "disable_sliding_window", False):
+        return False
+    text_config = getattr(draft_config, "hf_text_config", None)
+    layer_types = getattr(text_config, "layer_types", None)
+    return (
+        bool(layer_types)
+        and all(t == "sliding_attention" for t in layer_types)
+        and bool(getattr(text_config, "sliding_window", None))
+    )
 
 
 class PlatformEnum(enum.Enum):
@@ -1145,6 +1158,12 @@ class Platform:
                     spec_config is not None
                     and (draft_config := spec_config.draft_model_config) is not None
                     and not draft_config.use_mla
+                    # A drafter with only sliding-window layers holds its window,
+                    # not the context, and fits its pages into the hybrid page
+                    # (Attention.get_kv_cache_config). Counting it here
+                    # with int4 per-token-head KV (1056 bytes a token here, 1088
+                    # there) makes the "one token" page 34 tokens wide.
+                    and not _draft_is_windowed(draft_config)
                 ):
                     draft_parallel_config = (
                         spec_config.draft_parallel_config or parallel_config

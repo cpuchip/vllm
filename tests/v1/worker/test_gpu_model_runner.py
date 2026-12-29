@@ -370,6 +370,36 @@ def test_mamba_page_covers_a_drafter_with_more_kv_per_token(draft_kv_heads):
     assert cache_config.mamba_page_size_padded == max(target_page, draft_page)
 
 
+def test_windowed_drafter_leaves_the_mamba_page_alone():
+    """A drafter with only sliding-window layers fits its pages into the hybrid
+    page, so it gets the block size a drafter with a small page gets."""
+    from tests.v1.attention.utils import create_vllm_config
+
+    def sizes(kv_heads, last_layer):
+        vllm_config = create_vllm_config(model_name="Qwen/Qwen3.5-0.8B")
+        draft = SimpleNamespace(
+            use_mla=False,
+            get_num_kv_heads=lambda parallel_config: kv_heads,
+            get_head_size=lambda: 128,
+            hf_text_config=SimpleNamespace(
+                sliding_window=2048,
+                layer_types=["sliding_attention"] * 4 + [last_layer],
+            ),
+        )
+        vllm_config.speculative_config = SimpleNamespace(
+            draft_model_config=draft,
+            draft_parallel_config=None,
+            num_speculative_tokens=7,
+        )
+        Platform._align_hybrid_block_size(vllm_config, _mock_backend([MultipleOf(16)]))
+        cache_config = vllm_config.cache_config
+        return cache_config.block_size, cache_config.mamba_page_size_padded
+
+    small = sizes(1, "full_attention")
+    assert sizes(17, "sliding_attention") == small
+    assert sizes(17, "full_attention") != small
+
+
 @pytest.mark.parametrize("enable_prefix_caching", [False, True])
 def test_packed_hybrid_block_size_hook_sets_the_block_size(
     monkeypatch, enable_prefix_caching
