@@ -1793,6 +1793,33 @@ def test_mla_with_incompatible_swa_uses_one_full_allocation_group(caplog_vllm, d
     assert "attention compute is unchanged" in caplog_vllm.text
 
 
+@pytest.mark.parametrize(
+    ("full", "mamba", "draft", "sizes"),
+    [
+        (16, 48, 5, [8] * 8 + [5]),  # not 16 with 11 padding layers in the draft's
+        (16, 48, 8, [16] * 4 + [8]),
+        (16, 48, 0, [16] * 4),
+    ],
+)
+def test_windowed_draft_group_is_padded_by_less_than_its_size(
+    full, mamba, draft, sizes
+):
+    attn = new_kv_cache_spec()
+    state = MambaSpec(
+        block_size=attn.block_size,
+        shapes=((attn.page_size_bytes // 4,),),
+        dtypes=(torch.float32,),
+    )
+    window = replace(new_sliding_window_layer(), is_draft=True)
+    specs = {
+        **{f"full.{i}": full_layer(attn) for i in range(full)},
+        **{f"mamba.{i}": mamba_layer(state) for i in range(mamba)},
+        **{f"draft.{i}": window for i in range(draft)},
+    }
+    groups = get_kv_cache_groups(_grouping_config(), specs)
+    assert [len(g.layer_names) for g in groups] == sizes
+
+
 def test_hidden_states_with_tp_scales_page_size():
     """When TP shrinks KV pages below the hidden-state per-token cost,
     get_kv_cache_groups must scale up target block sizes so that the

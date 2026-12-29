@@ -401,6 +401,18 @@ def _get_kv_cache_groups_uniform_page_size(
         # layers while accommodating speculative decoding drafters that add
         # extra layers to one attention type.
         group_size = max_num_layers
+    # Leaving the windowed draft buckets out can make the groups too big for them:
+    # 16 full, 48 Mamba and 5 draft layers give groups of 16, so every window block
+    # carries 11 padding layers. Take the largest divisor that pads no such bucket
+    # by more than its own size (here 8: 3 padding layers, none on the target).
+    windowed = [layers for layers in layer_buckets if layers not in sizing_buckets]
+    if windowed and all(len(layers) % group_size == 0 for layers in sizing_buckets):
+        for size in range(group_size, 0, -1):
+            if group_size % size == 0 and all(
+                -len(layers) % size <= len(layers) for layers in windowed
+            ):
+                group_size = size
+                break
     grouped_layers = []
     for layers in layer_buckets:
         num_padding_layers = group_size - len(layers) % group_size
